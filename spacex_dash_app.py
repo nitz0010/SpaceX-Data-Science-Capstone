@@ -1,107 +1,137 @@
-import pandas as pd
-import dash
-from dash import html, dcc
-from dash.dependencies import Input, Output
+"""SpaceX Falcon 9 launch dashboard (Plotly Dash).
+
+Run with:
+    python spacex_dash_app.py
+then open http://127.0.0.1:8050
+
+Controls
+    * Launch-site dropdown - "All sites" or a single site.
+    * Payload range slider - restricts both charts to launches in that mass range.
+
+Charts
+    * Pie: successful landings per site (all sites) or landed vs. not landed (one site).
+    * Scatter: payload mass vs. landing result, coloured by orbit.
+"""
+from __future__ import annotations
+
+from math import ceil
+
 import plotly.express as px
-import requests
-import io
+import plotly.graph_objects as go
+from dash import Dash, Input, Output, dcc, html
 
-# --- PART 1: DATA LOADING & CLEANING ---
-url = "https://cf-courses-data.s3.us.cloud-object-storage.appdomain.cloud/IBM-DS0321EN-SkillsNetwork/datasets/dataset_part_2.csv"
-try:
-    s = requests.get(url).content
-    spacex_df = pd.read_csv(io.StringIO(s.decode('utf-8')))
-    
-    # Standardizing Launch Site Names to match Dropdown options
-    # This ensures "KSC LC-39A" matches regardless of CSV formatting
-    if 'Launch Site' not in spacex_df.columns:
-        spacex_df.rename(columns={'LaunchSite': 'Launch Site'}, inplace=True)
-    
-    # Cleaning site names to ensure they match our dropdown exactly
-    spacex_df['Launch Site'] = spacex_df['Launch Site'].str.replace('  ', ' ').str.strip()
-    
-except Exception as e:
-    print(f"Error loading data: {e}")
+from spacex_data import load_launches
 
-max_payload = spacex_df['PayloadMass'].max()
-min_payload = spacex_df['PayloadMass'].min()
+ALL_SITES = "ALL"
+RESULT_COLORS = {"Landed": "#2a9d8f", "Not landed": "#e76f51"}
 
-# --- PART 2: DASH APP LAYOUT ---
-app = dash.Dash(__name__)
+# --------------------------------------------------------------------------- #
+# Data
+# --------------------------------------------------------------------------- #
+df = load_launches()
+df["Result"] = df["Class"].map({1: "Landed", 0: "Not landed"})
 
-app.layout = html.Div(children=[
-    html.H1('SpaceX Launch Records Dashboard',
-            style={'textAlign': 'center', 'color': '#503D36', 'font-size': 40}),
-    
-    # TASK 1: Dropdown
-    dcc.Dropdown(id='site-dropdown',
-                 options=[
-                     {'label': 'All Sites', 'value': 'ALL'},
-                     {'label': 'CCAFS LC-40', 'value': 'CCAFS LC-40'},
-                     {'label': 'VAFB SLC-4E', 'value': 'VAFB SLC-4E'},
-                     {'label': 'KSC LC-39A', 'value': 'KSC LC-39A'},
-                     {'label': 'CCAFS SLC-40', 'value': 'CCAFS SLC-40'}
-                 ],
-                 value='ALL',
-                 placeholder="Select a Launch Site",
-                 searchable=True
-                 ),
-    html.Br(),
+site_names = sorted(df["LaunchSite"].dropna().unique())
+payload_max = int(ceil(df["PayloadMass"].max() / 1000) * 1000)
 
-    # TASK 2: Pie chart
-    html.Div(dcc.Graph(id='success-pie-chart')),
-    html.Br(),
+# --------------------------------------------------------------------------- #
+# Layout
+# --------------------------------------------------------------------------- #
+app = Dash(__name__)
+server = app.server  # exposes the Flask server for deployment (e.g. gunicorn)
 
-    html.P("Payload range (Kg):"),
-    # TASK 3: Range Slider
-    dcc.RangeSlider(id='payload-slider',
-                    min=0, max=10000, step=1000,
-                    marks={0: '0', 2500: '2500', 5000: '5000', 7500: '7500', 10000: '10000'},
-                    value=[min_payload, max_payload]),
-
-    # TASK 4: Scatter chart
-    html.Div(dcc.Graph(id='success-payload-scatter-chart')),
-])
-
-# --- PART 3: CALLBACK FUNCTIONS ---
-@app.callback(
-    [Output(component_id='success-pie-chart', component_property='figure'),
-     Output(component_id='success-payload-scatter-chart', component_property='figure')],
-    [Input(component_id='site-dropdown', component_property='value'),
-     Input(component_id='payload-slider', component_property='value')]
+app.layout = html.Div(
+    style={"maxWidth": "1100px", "margin": "0 auto", "padding": "0 16px", "fontFamily": "sans-serif"},
+    children=[
+        html.H1(
+            "SpaceX Falcon 9 Launch Records",
+            style={"textAlign": "center", "color": "#503D36", "fontSize": 36},
+        ),
+        dcc.Dropdown(
+            id="site-dropdown",
+            options=[{"label": "All sites", "value": ALL_SITES}]
+            + [{"label": site, "value": site} for site in site_names],
+            value=ALL_SITES,
+            clearable=False,
+            searchable=True,
+        ),
+        html.Br(),
+        dcc.Graph(id="success-pie-chart"),
+        html.P("Payload range (kg):", style={"fontWeight": "bold"}),
+        dcc.RangeSlider(
+            id="payload-slider",
+            min=0,
+            max=payload_max,
+            step=500,
+            marks={v: f"{v:,}" for v in range(0, payload_max + 1, 2500)},
+            value=[0, payload_max],
+            tooltip={"placement": "bottom"},
+        ),
+        dcc.Graph(id="success-payload-scatter-chart"),
+    ],
 )
-def update_graphs(entered_site, payload_range):
-    low, high = payload_range
-    # Filter dataset by payload slider range
-    df_filtered = spacex_df[(spacex_df['PayloadMass'] >= low) & (spacex_df['PayloadMass'] <= high)]
-    
-    if entered_site == 'ALL':
-        # Pie Chart for ALL sites
-        fig1 = px.pie(spacex_df, values='Class', 
-                      names='Launch Site', 
-                      title='Total Success Launches By Site')
-        # Scatter Chart for ALL sites
-        fig2 = px.scatter(df_filtered, x="PayloadMass", y="Class", 
-                          color="BoosterVersion",
-                          title='Correlation between Payload and Success for all Sites')
-    else:
-        # Filter data for specific site
-        site_df = spacex_df[spacex_df['Launch Site'] == entered_site]
-        
-        # Pie Chart: Success (1) vs Failure (0)
-        # We use names='Class' to show the split for that specific site
-        fig1 = px.pie(site_df, names='Class', 
-                      title=f'Success (1) vs Failure (0) for site {entered_site}')
-        
-        # Scatter Chart: Filtered by site AND payload range
-        site_scatter_df = df_filtered[df_filtered['Launch Site'] == entered_site]
-        fig2 = px.scatter(site_scatter_df, x="PayloadMass", y="Class", 
-                          color="BoosterVersion",
-                          title=f'Payload vs. Outcome for site {entered_site}')
-    
-    return fig1, fig2
 
-# --- PART 4: RUN APP ---
-if __name__ == '__main__':
-    # Use app.run() for newer versions of Dash/Python
+
+# --------------------------------------------------------------------------- #
+# Callbacks
+# --------------------------------------------------------------------------- #
+def empty_figure(message: str) -> go.Figure:
+    """A blank figure with a message, shown when a filter matches no launches."""
+    fig = go.Figure()
+    fig.update_layout(
+        title=message,
+        xaxis={"visible": False},
+        yaxis={"visible": False},
+    )
+    return fig
+
+
+@app.callback(
+    Output("success-pie-chart", "figure"),
+    Output("success-payload-scatter-chart", "figure"),
+    Input("site-dropdown", "value"),
+    Input("payload-slider", "value"),
+)
+def update_graphs(selected_site: str, payload_range: list[int]):
+    low, high = payload_range
+    in_range = df[df["PayloadMass"].between(low, high)]
+    subset = in_range if selected_site == ALL_SITES else in_range[in_range["LaunchSite"] == selected_site]
+
+    if subset.empty:
+        message = "No launches match the selected filters"
+        return empty_figure(message), empty_figure(message)
+
+    # Pie chart
+    if selected_site == ALL_SITES:
+        landed_by_site = subset.groupby("LaunchSite", as_index=False)["Class"].sum()
+        if landed_by_site["Class"].sum() == 0:
+            pie = empty_figure("No successful landings in this payload range")
+        else:
+            pie = px.pie(
+                landed_by_site, values="Class", names="LaunchSite",
+                title="Successful landings by launch site",
+            )
+    else:
+        outcome_counts = subset.groupby("Result", as_index=False).size()
+        pie = px.pie(
+            outcome_counts, values="size", names="Result", color="Result",
+            color_discrete_map=RESULT_COLORS,
+            title=f"Landing outcomes at {selected_site}",
+        )
+
+    # Scatter chart
+    scatter = px.scatter(
+        subset, x="PayloadMass", y="Result", color="Orbit", opacity=0.8,
+        category_orders={"Result": ["Not landed", "Landed"]},
+        labels={"PayloadMass": "Payload mass (kg)", "Result": "Landing result"},
+        hover_data=["FlightNumber", "LaunchSite"],
+        title="Payload mass vs. landing result"
+        + ("" if selected_site == ALL_SITES else f" - {selected_site}"),
+    )
+    scatter.update_traces(marker={"size": 11})
+
+    return pie, scatter
+
+
+if __name__ == "__main__":
     app.run(debug=True)
